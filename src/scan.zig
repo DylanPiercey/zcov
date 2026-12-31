@@ -3,8 +3,6 @@
 const std = @import("std");
 const yuku = @import("parser");
 
-pub const Hit = extern struct { source: i32, line: i32, count: i32 };
-
 /// Marks a branch V8 cannot speak to, so it is left out of the report entirely
 /// rather than counted as taken or as missed.
 pub const unknown_branch: i32 = std.math.minInt(i32);
@@ -53,34 +51,31 @@ pub const Item = struct {
     span_end: u32 = 0,
 };
 
-/// A scored function or branch, positioned in the original source.
-pub const ItemHit = struct {
-    source: i32,
-    line: i32,
-    col: i32,
-    count: i32,
-    is_branch: bool,
-    btype: BranchType,
-    slot: u16,
-    name_start: u32,
-    name_len: u32,
-    /// See `Item.span_end`. Kept in generated-code bytes: it only ever breaks a
-    /// tie between two groups at the same mapped position.
-    span_end: u32 = 0,
-};
+/// Where a count lands: a line and column of one of `Prepared.files`.
+pub const Place = struct { file: u32, line: i32, col: i32 };
+
+/// The V8 offsets to read a count at, ascending, and the slot each count is for.
+const Reads = struct { offsets: []const u32, slots: []const u32 };
 
 /// V8 offsets are UTF-16 code units; yuku's AST spans are bytes. Any non-ASCII
 /// source drifts between the two, so they are translated rather than compared.
 pub const Offsets = struct {
     line_b: []const u32,
     line_u16: []const u32,
-    code: []const u8,
+    /// The byte after each character longer in bytes than in units, and how far
+    /// apart the two are from there on.
+    drift_b: []const u32,
+    drift: []const u32,
 
     pub fn init(gpa: std.mem.Allocator, code: []const u8) !Offsets {
         var line_b: std.ArrayList(u32) = .empty;
         var line_u16: std.ArrayList(u32) = .empty;
+        var drift_b: std.ArrayList(u32) = .empty;
+        var drift: std.ArrayList(u32) = .empty;
         try line_b.append(gpa, 0);
         try line_u16.append(gpa, 0);
+        try drift_b.append(gpa, 0);
+        try drift.append(gpa, 0);
         var b: u32 = 0;
         var u: u32 = 0;
         while (b < code.len) {
@@ -91,11 +86,15 @@ pub const Offsets = struct {
             }
             u += if (len == 4) 2 else 1;
             b += len;
+            if (len == 1) continue;
+            try drift_b.append(gpa, b);
+            try drift.append(gpa, b - u);
         }
         return .{
             .line_b = try line_b.toOwnedSlice(gpa),
             .line_u16 = try line_u16.toOwnedSlice(gpa),
-            .code = code,
+            .drift_b = try drift_b.toOwnedSlice(gpa),
+            .drift = try drift.toOwnedSlice(gpa),
         };
     }
 
@@ -106,39 +105,13 @@ pub const Offsets = struct {
 
     /// Byte offset -> UTF-16 offset, which is the space V8 ranges live in.
     pub fn toU16(self: Offsets, byte_off: u32) u32 {
-        const idx = upperBound(self.line_b, byte_off) - 1;
-        var b = self.line_b[idx];
-        var u = self.line_u16[idx];
-        while (b < byte_off and b < self.code.len) {
-            const len = std.unicode.utf8ByteSequenceLength(self.code[b]) catch 1;
-            u += if (len == 4) 2 else 1;
-            b += len;
-        }
-        return u;
+        return byte_off - self.drift[upperBound(self.drift_b, byte_off) - 1];
     }
 
     /// UTF-16 column within the line holding `byte_off`.
     pub fn columnU16(self: Offsets, byte_off: u32) u32 {
         const idx = upperBound(self.line_b, byte_off) - 1;
         return self.toU16(byte_off) - self.line_u16[idx];
-    }
-};
-
-/// Everything one bundle's scan produced, positioned in the original sources.
-pub const Result = struct {
-    sources: []const []const u8,
-    hits: []Hit,
-    /// Lines proved live by any mapping segment landing in executed code. Only
-    /// lifts statements that already exist; never invents a line.
-    resolved: []Hit,
-    /// Functions and branches, positioned in the original source.
-    items: []ItemHit,
-    /// The generated code, which `ItemHit.name_start/len` index into.
-    code: []const u8,
-    arena: std.heap.ArenaAllocator,
-
-    pub fn deinit(self: *Result) void {
-        self.arena.deinit();
     }
 };
 
@@ -237,35 +210,21 @@ pub fn lessRange(_: void, a: Range, b: Range) bool {
     return a.end > b.end;
 }
 
-/// Innermost range containing `offset`, using a stack sweep over sorted ranges.
-pub fn scoreOffsets(gpa: std.mem.Allocator, offsets: []const u32, ranges: []Range) ![]i32 {
-    return scoreOffsetsOpt(gpa, offsets, ranges, true);
-}
-
+/// Raises each slot of `counts` to the highest count read for it: that of the
+/// innermost range containing the offset, by a stack sweep over sorted ranges.
 /// `skip_fn_roots` is the statement rule below. Functions and branches want the
 /// plain innermost range: a function's count *is* the count of its own range.
-pub fn scoreOffsetsOpt(
+fn scoreOffsets(
     gpa: std.mem.Allocator,
-    offsets: []const u32,
-    ranges: []Range,
+    reads: Reads,
+    ranges: []const Range,
     skip_fn_roots: bool,
-) ![]i32 {
-    return scoreOffsetsSkip(gpa, offsets, ranges, skip_fn_roots, null);
-}
-
-pub fn scoreOffsetsSkip(
-    gpa: std.mem.Allocator,
-    offsets: []const u32,
-    ranges: []Range,
-    skip_fn_roots: bool,
-    skip_own: ?[]const bool,
-) ![]i32 {
-    const counts = try gpa.alloc(i32, offsets.len);
-    @memset(counts, 0);
+    counts: []i32,
+) !void {
     var open: std.ArrayList(Range) = .empty;
     defer open.deinit(gpa);
     var next: usize = 0;
-    for (offsets, 0..) |offset, idx| {
+    for (reads.offsets, reads.slots) |offset, slot| {
         while (next < ranges.len and ranges[next].start <= offset) {
             try open.append(gpa, ranges[next]);
             next += 1;
@@ -277,24 +236,27 @@ pub fn scoreOffsetsSkip(
         // prefer the enclosing count -- but fall back to it at a module's start.
         var fallback: ?i32 = null;
         var i = open.items.len;
-        counts[idx] = 0;
         while (i > 0) {
             i -= 1;
             const r = open.items[i];
             // Only the top of the stack is popped, so an entry below it may have
             // already ended; a finished sibling must not lend out its count.
             if (r.end <= offset) continue;
-            const own = skip_own != null and skip_own.?[idx];
-            if ((skip_fn_roots and r.fn_root and r.start == offset) or (own and r.start == offset)) {
+            if (skip_fn_roots and r.fn_root and r.start == offset) {
                 if (fallback == null) fallback = r.count;
                 continue;
             }
-            counts[idx] = r.count;
+            counts[slot] = @max(counts[slot], r.count);
             fallback = null;
             break;
         }
-        if (fallback) |c| counts[idx] = c;
+        if (fallback) |c| counts[slot] = @max(counts[slot], c);
     }
+}
+
+fn zeros(a: std.mem.Allocator, n: usize) ![]i32 {
+    const counts = try a.alloc(i32, n);
+    @memset(counts, 0);
     return counts;
 }
 
@@ -357,9 +319,6 @@ pub const Span2 = struct {
 pub const Probe = struct {
     probe: u32,
     loc: u32,
-    /// A loop's own range counts *iterations*, but what matters is how often the
-    /// statement was reached, which is the count of the enclosing range.
-    skip_own: bool = false,
 };
 
 /// Start and end offsets of every statement, for containment repair.
@@ -475,7 +434,7 @@ pub fn statementOffsets(
             try out.append(gpa, .{ .probe = spans[@intFromEnum(value)].start, .loc = spans[@intFromEnum(value)].start });
             continue;
         }
-        try out.append(gpa, .{ .probe = s.start, .loc = s.start, .skip_own = false });
+        try out.append(gpa, .{ .probe = s.start, .loc = s.start });
     }
 }
 
@@ -496,10 +455,6 @@ pub fn continuationReach(
     const data = tree.nodes.items(.data);
     const spans = tree.nodes.items(.span);
 
-    // {position, end of the list to reach, how far the range must already
-    // reach for that to be allowed}, in byte offsets.
-    var pairs: std.ArrayList([3]u32) = .empty;
-    defer pairs.deinit(gpa);
     for (data, spans) |d, s| {
         const body: yuku.ast.IndexRange = switch (d) {
             .program => |n| n.body,
@@ -513,7 +468,7 @@ pub fn continuationReach(
         };
         for (tree.extra(body)) |child| {
             const end = spans[@intFromEnum(child)].end;
-            if (end < s.end) try pairs.append(gpa, .{ end, s.end, 0 });
+            if (end < s.end) try addReach(gpa, &reach_from, off, end, s.end, 0);
             // A `try` carries a counter at its `catch` end too, but stretching
             // that is sound only once it already reaches past the `finally`.
             var inner = child;
@@ -525,47 +480,27 @@ pub fn continuationReach(
             if (t.handler == .null or t.finalizer == .null) continue;
             const handler_end = spans[@intFromEnum(t.handler)].end;
             const finalizer_end = spans[@intFromEnum(t.finalizer)].end;
-            if (handler_end < s.end) try pairs.append(gpa, .{ handler_end, s.end, finalizer_end });
-        }
-    }
-    if (pairs.items.len == 0) return reach_from;
-
-    // One walk over the code rather than one per offset: `toU16` starts at the
-    // line start, and a minified bundle is a single very long line.
-    const needed = try gpa.alloc(u32, pairs.items.len * 3);
-    defer gpa.free(needed);
-    for (pairs.items, 0..) |p, i| {
-        needed[i * 3] = p[0];
-        needed[i * 3 + 1] = p[1];
-        needed[i * 3 + 2] = p[2];
-    }
-    std.sort.pdq(u32, needed, {}, std.sort.asc(u32));
-    var as_u16 = std.AutoHashMap(u32, u32).init(gpa);
-    defer as_u16.deinit();
-    {
-        var b: u32 = 0;
-        var u: u32 = 0;
-        for (needed) |target| {
-            while (b < target and b < off.code.len) {
-                const len = std.unicode.utf8ByteSequenceLength(off.code[b]) catch 1;
-                u += if (len == 4) 2 else 1;
-                b += len;
-            }
-            try as_u16.put(target, u);
-        }
-    }
-
-    for (pairs.items) |p| {
-        const list_end = as_u16.get(p[1]) orelse continue;
-        const min_end = as_u16.get(p[2]) orelse continue;
-        const g = try reach_from.getOrPut(gpa, as_u16.get(p[0]) orelse continue);
-        // Two lists can only end a statement at the same offset in code written
-        // without separators; the shorter reach is the safer read.
-        if (!g.found_existing or g.value_ptr.list_end > list_end) {
-            g.value_ptr.* = .{ .list_end = list_end, .min_end = min_end };
+            if (handler_end < s.end) try addReach(gpa, &reach_from, off, handler_end, s.end, finalizer_end);
         }
     }
     return reach_from;
+}
+
+/// Lets a range starting at `from` reach `list_end`, once it already reaches
+/// `min_end`. All three are byte offsets.
+fn addReach(
+    gpa: std.mem.Allocator,
+    reach_from: *ReachMap,
+    off: Offsets,
+    from: u32,
+    list_end: u32,
+    min_end: u32,
+) !void {
+    const reach: Reach = .{ .list_end = off.toU16(list_end), .min_end = off.toU16(min_end) };
+    const g = try reach_from.getOrPut(gpa, off.toU16(from));
+    // Two lists can only end a statement at the same offset in code written
+    // without separators; the shorter reach is the safer read.
+    if (!g.found_existing or g.value_ptr.list_end > reach.list_end) g.value_ptr.* = reach;
 }
 
 /// Widens this process's ranges to the extent `continuationReach` recovered.
@@ -981,59 +916,47 @@ fn flattenLogical(
 
 /// Scores items that are not in probe order, returning counts in the order the
 /// items were collected so the implicit-else subtraction still lines up.
-pub fn scoreItems(
-    gpa: std.mem.Allocator,
-    items: []const Item,
-    off: Offsets,
-    ranges: []Range,
-) ![]i32 {
-    const probes = try gpa.alloc(u32, items.len);
-    for (items, 0..) |it, i| probes[i] = off.toU16(it.probe) + it.bias;
-    const order = try gpa.alloc(u32, items.len);
-    for (order, 0..) |*o, i| o.* = @intCast(i);
-    std.sort.pdq(u32, order, probes, struct {
-        fn lt(p: []const u32, x: u32, y: u32) bool {
-            return p[x] < p[y];
-        }
-    }.lt);
+fn scoreItems(gpa: std.mem.Allocator, prep: *const Prepared, ranges: []const Range) ![]i32 {
+    const counts = try zeros(gpa, prep.items.len);
+    try scoreOffsets(gpa, prep.item_reads, ranges, false, counts);
 
-    const sorted = try gpa.alloc(u32, items.len);
-    for (order, 0..) |o, i| sorted[i] = probes[o];
-    const scored = try scoreOffsetsOpt(gpa, sorted, ranges, false);
-
-    const counts = try gpa.alloc(i32, items.len);
-    for (order, 0..) |o, i| counts[o] = scored[i];
+    // An implicit else ran however many times its `if` did that its body did not.
+    for (prep.items, 0..) |it, i| {
+        // Clamped: an overshooting zero range can swallow the `if` but not its
+        // body, and a branch cannot be taken fewer than no times.
+        if (it.implicit and i > 0) counts[i] = @max(0, counts[i] - counts[i - 1]);
+    }
 
     // Most scripts have a few default parameters and answer them by scanning
     // the ranges below. One with thousands would make that quadratic, so once
     // the scanning has cost more than the index would, the index gets built.
     var zero_reach: []u32 = &.{};
     var scanned: usize = 0;
-
-    // An implicit else ran however many times its `if` did that its body did not.
-    for (items, 0..) |it, i| {
-        // Clamped: an overshooting zero range can swallow the `if` but not its
-        // body, and a branch cannot be taken fewer than no times.
-        if (it.implicit and i > 0) counts[i] = @max(0, counts[i] - counts[i - 1]);
-        if (!it.unevidenced) continue;
+    for (prep.defaults) |default| {
         // V8 emits ranges only for code that did *not* run, so a zero range over
         // the expression proves the default was skipped. Otherwise it is unknown.
-        const lo = off.toU16(it.probe);
-        const hi = off.toU16(it.end);
-        counts[i] = unknown_branch;
+        counts[default.item] = unknown_branch;
         if (zero_reach.len == 0) {
             for (ranges) |r| {
-                if (r.start > lo) break;
+                if (r.start > default.start) break;
                 scanned += 1;
-                if (r.count == 0 and r.end >= hi) counts[i] = 0;
+                if (r.count == 0 and r.end >= default.end) counts[default.item] = 0;
             }
             if (scanned > 2 * ranges.len) zero_reach = try zeroReach(gpa, ranges);
             continue;
         }
-        const upto = rangesStartingAtOrBefore(ranges, lo);
-        if (upto > 0 and zero_reach[upto - 1] >= hi) counts[i] = 0;
+        const upto = rangesStartingAtOrBefore(ranges, default.start);
+        if (upto > 0 and zero_reach[upto - 1] >= default.end) counts[default.item] = 0;
     }
     return counts;
+}
+
+/// Unknown wins over a count. A default parameter is only ever proven skipped
+/// per process, so one that could not tell keeps the whole branch out of the
+/// report rather than letting the other's zero read as a miss.
+pub fn mergeBranch(a: i32, b: i32) i32 {
+    if (a == unknown_branch or b == unknown_branch) return unknown_branch;
+    return a +| b;
 }
 
 /// The furthest any zero range starting at or before each index reaches, so a
@@ -1072,35 +995,87 @@ pub fn lessProbe(_: void, a: Probe, b: Probe) bool {
     return a.probe < b.probe;
 }
 
-/// A script's parse, and everything else that does not depend on the V8 ranges.
-/// A script that ran in sixteen processes has sixteen range sets and one of
-/// these, rather than sixteen identical parses.
-pub const Prepared = struct {
+/// A line of one of `Prepared.files`.
+pub const Line = struct { file: u32, line: i32 };
+const Lines = std.AutoArrayHashMapUnmanaged(Line, void);
+
+/// The UTF-16 extent of a default parameter's expression, and its item.
+const Default = struct { item: u32, start: u32, end: u32 };
+
+/// Takes a position in a script to the source it came from.
+const Mapping = struct {
     off: Offsets,
-    probes: []Probe,
-    items: []Item,
+    /// Null for a script that is its own source, which is not the same as a map
+    /// decoding to no segments: that file is still generated code.
+    segments: ?[]const Segment,
+    /// Which of `Prepared.files` each source is, null for one nobody reports.
+    file_of: []const ?u32,
+
+    fn place(self: Mapping, byte_off: u32) ?Place {
+        const line = self.off.line(byte_off);
+        // Source map columns are UTF-16 units too.
+        const col = self.off.columnU16(byte_off);
+        const segments = self.segments orelse return .{ .file = 0, .line = line, .col = @intCast(col) };
+        const seg = findSegment(segments, @intCast(line - 1), col) orelse return null;
+        var at = self.segmentStart(seg) orelse return null;
+        // A segment covers a span, so the source column has to advance with the
+        // generated one. Taking `src_col` verbatim lands every item that starts
+        // mid-span on whatever the segment opened with -- a callee, a string --
+        // and a bundle that does map the item exactly then disagrees about where
+        // it is, so the two never merge and one reads as never run. It wraps, as a
+        // corrupt map can hold any number.
+        at.col +%= @intCast(col - seg.gen_col);
+        return at;
+    }
+
+    fn segmentStart(self: Mapping, seg: Segment) ?Place {
+        if (!validSegment(seg, self.file_of.len)) return null;
+        // Source-map lines are 0-based; coverage reports 1-based.
+        return .{
+            .file = self.file_of[@intCast(seg.source)] orelse return null,
+            .line = seg.src_line + 1,
+            .col = seg.src_col,
+        };
+    }
+};
+
+/// A script's parse, and everything else that does not depend on the V8 ranges:
+/// which offsets to read, and where each count lands. A script has one of these
+/// however many times it loaded, and a test runner that opens a page per test
+/// loads its runtime thousands of times.
+pub const Prepared = struct {
+    /// The files counts land in: the sources a map names, or the script itself.
+    files: []const []const u8,
+    /// Every line a statement lands on.
+    lines: []const Line,
+    statements: Reads,
+    /// Every line a mapping segment lands on, statement or not.
+    resolved: []const Line,
+    segments: Reads,
+    items: []const Item,
+    /// Where each item lands, or null when nothing maps it.
+    places: []const ?Place,
+    item_reads: Reads,
+    defaults: []const Default,
     reach: ReachMap,
-    /// Whether a map was found, which is not the same as it decoding to any
-    /// segments: an empty `mappings` still means the file is generated code.
-    mapped: bool,
     /// The line denominator, for a script that is its own source. Saves the
     /// report walk parsing the same file a second time.
     spans: []Span2,
-    segments: []Segment,
-    seg_probes: []u32,
-    sources: []const []const u8,
-    code: []const u8,
+    off: Offsets,
 };
 
 /// Allocates entirely from `a`, which the caller owns and frees; nothing here
-/// outlives the script it describes.
+/// outlives the script it describes. `paths` says which files counts land in:
+/// `script` is this one, and `source` finds what a map calls a source.
 pub fn prepare(
     a: std.mem.Allocator,
     code: []const u8,
     map_json: ?[]const u8,
     lang: yuku.ast.Lang,
+    paths: anytype,
 ) !Prepared {
-    var sources: std.ArrayList([]const u8) = .empty;
+    var files: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var file_of: std.ArrayList(?u32) = .empty;
     var segments: []Segment = &.{};
     if (map_json) |mj| {
         // Every field is checked before it is read: a half-written or hand-made
@@ -1117,27 +1092,28 @@ pub fn prepare(
         }
         for (sources_val.array.items) |s| {
             const raw = if (s == .string) s.string else "";
-            if (root.len == 0 or raw.len == 0 or std.fs.path.isAbsolute(raw)) {
-                try sources.append(a, raw);
-            } else if (root[root.len - 1] == '/') {
-                try sources.append(a, try std.mem.concat(a, u8, &.{ root, raw }));
-            } else {
-                try sources.append(a, try std.mem.concat(a, u8, &.{ root, "/", raw }));
-            }
+            const name = if (root.len == 0 or raw.len == 0 or std.fs.path.isAbsolute(raw))
+                raw
+            else if (root[root.len - 1] == '/')
+                try std.mem.concat(a, u8, &.{ root, raw })
+            else
+                try std.mem.concat(a, u8, &.{ root, "/", raw });
+            const path = paths.source(name);
+            try file_of.append(a, if (path) |p| @intCast((try files.getOrPut(a, p)).index) else null);
         }
         const mappings_val = map.value.object.get("mappings") orelse return error.NoMappings;
         if (mappings_val != .string) return error.BadSourceMap;
         segments = try decodeMappings(a, mappings_val.string);
         std.sort.pdq(Segment, segments, {}, lessSegment);
-    }
+    } else try files.put(a, paths.script, {});
 
     var tree = yuku.parse(a, code, parseOptions(code, lang)) catch return error.ParseFailed;
     const ignore = try ignoreRanges(a, &tree, code);
-    var offsets: std.ArrayList(Probe) = .empty;
-    try statementOffsets(a, &tree, ignore, &offsets);
-    std.sort.pdq(Probe, offsets.items, {}, lessProbe);
-    var raw_items: std.ArrayList(Item) = .empty;
-    try collectItems(a, &tree, ignore, &raw_items);
+    var probes: std.ArrayList(Probe) = .empty;
+    try statementOffsets(a, &tree, ignore, &probes);
+    std.sort.pdq(Probe, probes.items, {}, lessProbe);
+    var items: std.ArrayList(Item) = .empty;
+    try collectItems(a, &tree, ignore, &items);
 
     // A bundle's sources are other files, so only a script V8 ran directly can
     // hand its denominator to the report.
@@ -1145,154 +1121,107 @@ pub fn prepare(
     if (map_json == null) try statementSpans(a, &tree, ignore, &spans);
 
     const off = try Offsets.init(a, code);
-    const reach = try continuationReach(a, &tree, off);
+    const mapping: Mapping = .{
+        .off = off,
+        .segments = if (map_json == null) null else segments,
+        .file_of = file_of.items,
+    };
 
-    // Where each mapping segment lands in the generated code, which the ranges
-    // are then swept for. The segments do not move between sets.
-    //
-    // A stale map can name a line or column the generated file does not have.
-    // Those get an offset past every range rather than being folded to zero,
-    // which used to score them against whatever was live at the file's start.
-    const end_u = off.toU16(@intCast(off.code.len));
-    const seg_probes = try a.alloc(u32, segments.len);
-    for (segments, 0..) |seg, i| {
-        const line_idx: usize = @intCast(seg.gen_line);
-        if (line_idx >= off.line_u16.len) {
-            seg_probes[i] = std.math.maxInt(u32);
-            continue;
-        }
-        const line_end = if (line_idx + 1 < off.line_u16.len) off.line_u16[line_idx + 1] else end_u;
-        const at = @as(u64, off.line_u16[line_idx]) + seg.gen_col;
-        seg_probes[i] = if (at > line_end) std.math.maxInt(u32) else @intCast(at);
+    var lines: Lines = .empty;
+    var statement_offsets: std.ArrayList(u32) = .empty;
+    var statement_slots: std.ArrayList(u32) = .empty;
+    for (probes.items) |p| {
+        const at = mapping.place(p.loc) orelse continue;
+        const line = try lines.getOrPut(a, .{ .file = at.file, .line = at.line });
+        try statement_offsets.append(a, off.toU16(p.probe));
+        try statement_slots.append(a, @intCast(line.index));
     }
 
+    var resolved: Lines = .empty;
+    var segment_offsets: std.ArrayList(u32) = .empty;
+    var segment_slots: std.ArrayList(u32) = .empty;
+    const end_u = off.toU16(@intCast(code.len));
+    for (segments) |seg| {
+        const at = mapping.segmentStart(seg) orelse continue;
+        // A stale map can name a line or column the generated file does not
+        // have, and nothing ran there.
+        if (seg.gen_line >= off.line_u16.len) continue;
+        const next_line = seg.gen_line + 1;
+        const line_end = if (next_line < off.line_u16.len) off.line_u16[next_line] else end_u;
+        const offset = @as(u64, off.line_u16[seg.gen_line]) + seg.gen_col;
+        if (offset > line_end) continue;
+        const line = try resolved.getOrPut(a, .{ .file = at.file, .line = at.line });
+        try segment_offsets.append(a, @intCast(offset));
+        try segment_slots.append(a, @intCast(line.index));
+    }
+
+    const places = try a.alloc(?Place, items.items.len);
+    const item_offsets = try a.alloc(u32, items.items.len);
+    const item_slots = try a.alloc(u32, items.items.len);
+    var defaults: std.ArrayList(Default) = .empty;
+    for (items.items, places, item_offsets, item_slots, 0..) |it, *place, *offset, *slot, i| {
+        place.* = mapping.place(it.loc);
+        offset.* = off.toU16(it.probe) + it.bias;
+        slot.* = @intCast(i);
+        if (!it.unevidenced) continue;
+        try defaults.append(a, .{ .item = slot.*, .start = off.toU16(it.probe), .end = off.toU16(it.end) });
+    }
+    std.sort.pdq(u32, item_slots, item_offsets, struct {
+        fn lt(offsets: []const u32, x: u32, y: u32) bool {
+            return offsets[x] < offsets[y];
+        }
+    }.lt);
+    std.sort.pdq(u32, item_offsets, {}, std.sort.asc(u32));
+
     return .{
-        .off = off,
-        .mapped = map_json != null,
-        .probes = try offsets.toOwnedSlice(a),
-        .items = try raw_items.toOwnedSlice(a),
-        .reach = reach,
+        .files = files.keys(),
+        .lines = lines.keys(),
+        .statements = .{ .offsets = statement_offsets.items, .slots = statement_slots.items },
+        .resolved = resolved.keys(),
+        .segments = .{ .offsets = segment_offsets.items, .slots = segment_slots.items },
+        .items = items.items,
+        .places = places,
+        .item_reads = .{ .offsets = item_offsets, .slots = item_slots },
+        .defaults = defaults.items,
+        .reach = try continuationReach(a, &tree, off),
         .spans = try spans.toOwnedSlice(a),
-        .segments = segments,
-        .seg_probes = seg_probes,
-        .sources = try sources.toOwnedSlice(a),
-        .code = code,
+        .off = off,
     };
 }
 
-/// Scores one process's ranges against an already-prepared script. `scratch` is
-/// per-set working memory; the results are appended with `gpa`.
-pub fn scoreSet(
-    scratch: std.mem.Allocator,
-    gpa: std.mem.Allocator,
-    prep: *const Prepared,
-    ranges: []Range,
-    hits: *std.ArrayList(Hit),
-    resolved: *std.ArrayList(Hit),
-    items_out: *std.ArrayList(ItemHit),
-) !void {
-    const a = scratch;
-    const off = prep.off;
-    const mapped = prep.mapped;
+/// What a script's range sets add up to, slot for slot with `Prepared`.
+pub const Totals = struct {
+    lines: []i32,
+    resolved: []i32,
+    items: []i32,
+
+    pub fn init(a: std.mem.Allocator, prep: *const Prepared) !Totals {
+        return .{
+            .lines = try zeros(a, prep.lines.len),
+            .resolved = try zeros(a, prep.resolved.len),
+            .items = try zeros(a, prep.items.len),
+        };
+    }
+};
+
+/// Adds one range set to a script's totals. `scratch` is per-set working memory.
+///
+/// Within one set the highest count on a line wins; across sets the counts add,
+/// because each process really did execute the line that often.
+pub fn scoreSet(scratch: std.mem.Allocator, prep: *const Prepared, ranges: []Range, totals: Totals) !void {
     applyContinuations(prep.reach, ranges);
+    const lines = try zeros(scratch, prep.lines.len);
+    try scoreOffsets(scratch, prep.statements, ranges, true, lines);
+    for (totals.lines, lines) |*total, count| total.* +|= count;
 
-    const probes = try a.alloc(u32, prep.probes.len);
-    const skip_own = try a.alloc(bool, prep.probes.len);
-    for (prep.probes, 0..) |o, i| {
-        probes[i] = off.toU16(o.probe);
-        skip_own[i] = o.skip_own;
-    }
-    const counts = try scoreOffsetsSkip(a, probes, ranges, true, skip_own);
+    // Every segment, not just the ones a statement sits on: a bundler inlines
+    // code whose statements never anchor anywhere.
+    try scoreOffsets(scratch, prep.segments, ranges, true, totals.resolved);
 
-    if (!mapped) {
-        for (prep.probes, counts) |o, count| {
-            try hits.append(gpa, .{ .source = -1, .line = off.line(o.loc), .count = count });
-        }
-    } else {
-        // --- offsets -> generated line/col -> source line ------------------
-        var acc = std.AutoHashMap(u64, i32).init(a);
-        for (prep.probes, counts) |o, count| {
-            const gl: u32 = @intCast(off.line(o.loc) - 1);
-            // Source map columns are UTF-16 units too.
-            const gc: u32 = off.columnU16(o.loc);
-            const seg = findSegment(prep.segments, gl, gc) orelse continue;
-            if (!validSegment(seg, prep.sources.len)) continue;
-            // Source-map lines are 0-based; coverage reports 1-based.
-            const key = (@as(u64, @intCast(seg.source)) << 32) | @as(u64, @intCast(seg.src_line + 1));
-            const g = try acc.getOrPut(key);
-            if (!g.found_existing or g.value_ptr.* < count) g.value_ptr.* = count;
-        }
-        var it = acc.iterator();
-        while (it.next()) |e| {
-            try hits.append(gpa, .{
-                .source = @intCast(e.key_ptr.* >> 32),
-                .line = @intCast(e.key_ptr.* & 0xffffffff),
-                .count = e.value_ptr.*,
-            });
-        }
-
-        // Second pass over every segment, not just the ones a statement sits on:
-        // a bundler inlines code whose statements never anchor anywhere.
-        var seg_acc = std.AutoHashMap(u64, i32).init(a);
-        const seg_counts = try scoreOffsets(a, prep.seg_probes, ranges);
-        for (prep.segments, seg_counts) |seg, count| {
-            if (count == 0) continue;
-            if (!validSegment(seg, prep.sources.len)) continue;
-            const key = (@as(u64, @intCast(seg.source)) << 32) | @as(u64, @intCast(seg.src_line + 1));
-            const prev = seg_acc.get(key) orelse 0;
-            if (count > prev) try seg_acc.put(key, count);
-        }
-        var ri = seg_acc.iterator();
-        while (ri.next()) |e| {
-            try resolved.append(gpa, .{
-                .source = @intCast(e.key_ptr.* >> 32),
-                .line = @intCast(e.key_ptr.* & 0xffffffff),
-                .count = e.value_ptr.*,
-            });
-        }
-    }
-
-    // --- functions and branches -------------------------------------------
-    const item_counts = try scoreItems(a, prep.items, off, ranges);
     // `unknown_branch` travels to the merge rather than being dropped here: one
     // appearance proving a default skipped must not outvote one that could not tell.
-    for (prep.items, item_counts) |item, count| {
-        if (!mapped) {
-            try items_out.append(gpa, .{
-                .source = -1,
-                .line = off.line(item.loc),
-                .col = @intCast(off.columnU16(item.loc)),
-                .count = count,
-                .is_branch = item.is_branch,
-                .btype = item.btype,
-                .slot = item.slot,
-                .span_end = item.span_end,
-                .name_start = item.name_start,
-                .name_len = item.name_len,
-            });
-            continue;
-        }
-        const gl: u32 = @intCast(off.line(item.loc) - 1);
-        const gc: u32 = off.columnU16(item.loc);
-        const seg = findSegment(prep.segments, gl, gc) orelse continue;
-        if (!validSegment(seg, prep.sources.len)) continue;
-        // A segment covers a span, so the source column has to advance with the
-        // generated one. Taking `src_col` verbatim lands every item that starts
-        // mid-span on whatever the segment opened with -- a callee, a string --
-        // and a bundle that does map the item exactly then disagrees about where
-        // it is, so the two never merge and one reads as never run.
-        try items_out.append(gpa, .{
-            .source = seg.source,
-            .line = seg.src_line + 1,
-            .col = seg.src_col + @as(i32, @intCast(gc - seg.gen_col)),
-            .count = count,
-            .is_branch = item.is_branch,
-            .btype = item.btype,
-            .slot = item.slot,
-            .span_end = item.span_end,
-            .name_start = item.name_start,
-            .name_len = item.name_len,
-        });
+    for (totals.items, try scoreItems(scratch, prep, ranges)) |*total, count| {
+        total.* = mergeBranch(total.*, count);
     }
 }
 

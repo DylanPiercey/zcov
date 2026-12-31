@@ -291,6 +291,58 @@ for (const c of CASES) {
     failed++;
     console.log(`  FAIL  a segment past the generated file invents no coverage\n          ${lcov.slice(0, 200)}`);
   }
+
+  // Nor does a column its line does not have hide the segments after it. The
+  // second line's only segment starts mid-statement, so nothing else covers it.
+  const lines = [[[0, 0, 0, 0], [900, 0, 0, 0]], [[2, 0, 1, 0]]];
+  fs.writeFileSync(path.join(proj, "bundle.js"), 'console.log("ran");\nconsole.log("too");\n//# sourceMappingURL=bundle.js.map\n');
+  fs.writeFileSync(path.join(proj, "src.js"), "first();\nsecond();\n");
+  fs.writeFileSync(path.join(proj, "bundle.js.map"), JSON.stringify({ version: 3, sources: ["src.js"], names: [], mappings: lines.map((segs) => segs.map((seg) => seg.map(enc).join("")).join(",")).join(";") }));
+  spawnSync(ZCOV, ["--cwd", ".", "-r", "lcov", "--", process.execPath, "bundle.js"], { cwd: proj, encoding: "utf8" });
+  const after = fs.readFileSync(path.join(proj, "coverage", "lcov.info"), "utf8");
+  extra++;
+  if (/^DA:2,1$/m.test(after)) console.log("  ok    a segment past its line hides none after it");
+  else {
+    failed++;
+    console.log(`  FAIL  a segment past its line hides none after it\n          ${after.slice(0, 200)}`);
+  }
+}
+
+// A map can spell one source two ways. A load still counts a line once.
+{
+  const proj = path.join(dir, "source-twice");
+  fs.mkdirSync(proj, { recursive: true });
+  fs.writeFileSync(path.join(proj, "bundle.js"), 'console.log("ran");\nconsole.log("too");\n//# sourceMappingURL=bundle.js.map\n');
+  fs.writeFileSync(path.join(proj, "src.js"), "both();\n");
+  fs.writeFileSync(path.join(proj, "bundle.js.map"), JSON.stringify({ version: 3, sources: ["src.js", "./src.js"], names: [], mappings: "AAAA;ACAA" }));
+  spawnSync(ZCOV, ["--cwd", ".", "-r", "lcov", "--", process.execPath, "bundle.js"], { cwd: proj, encoding: "utf8" });
+  const lcov = fs.readFileSync(path.join(proj, "coverage", "lcov.info"), "utf8");
+  extra++;
+  if (/^DA:1,1$/m.test(lcov)) console.log("  ok    a source named twice counts once per load");
+  else {
+    failed++;
+    console.log(`  FAIL  a source named twice counts once per load\n          ${lcov.slice(0, 200)}`);
+  }
+}
+
+// Columns are UTF-16 units, as a string's indexes are. Each name starts at or
+// right after a character that is longer than that in bytes.
+{
+  const proj = path.join(dir, "wide-columns");
+  fs.mkdirSync(proj, { recursive: true });
+  const names = ["a", "é", "漢", "𝒳", "z"];
+  const code = names.map((name) => `function\u00a0${name}(){}`).join("") + "z();\n";
+  fs.writeFileSync(path.join(proj, "main.js"), code);
+  spawnSync(ZCOV, ["--cwd", ".", "-r", "json", "--", process.execPath, "main.js"], { cwd: proj, encoding: "utf8" });
+  const [file] = Object.values(JSON.parse(fs.readFileSync(path.join(proj, "coverage", "coverage-final.json"), "utf8")));
+  const got = Object.entries(file.fnMap).map(([id, fn]) => `${fn.name}@${fn.decl.start.column}:${file.f[id]}`).join(" ");
+  const want = names.map((name) => `${name}@${code.indexOf(name + "(")}:${name === "z" ? 1 : 0}`).join(" ");
+  extra++;
+  if (got === want) console.log("  ok    a column after wide characters counts UTF-16 units");
+  else {
+    failed++;
+    console.log(`  FAIL  a column after wide characters counts UTF-16 units\n          want ${want}\n          got  ${got}`);
+  }
 }
 
 // `**/test/**` must not match `contest/`: a `**` may only resume where a path

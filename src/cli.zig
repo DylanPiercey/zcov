@@ -427,20 +427,12 @@ fn coalesceBranchColumns(a: std.mem.Allocator, brs: *BrMap) !void {
         if (!gop.found_existing) {
             gop.value_ptr.* = e.value_ptr.*;
         } else {
-            gop.value_ptr.count = mergeBranch(gop.value_ptr.count, e.value_ptr.count);
+            gop.value_ptr.count = scan.mergeBranch(gop.value_ptr.count, e.value_ptr.count);
             if (e.value_ptr.span_end > gop.value_ptr.span_end) gop.value_ptr.span_end = e.value_ptr.span_end;
             gop.value_ptr.direct = gop.value_ptr.direct or e.value_ptr.direct;
         }
     }
     brs.* = out;
-}
-
-/// Unknown wins over a count. A default parameter is only ever proven skipped
-/// per process, so one that could not tell keeps the whole branch out of the
-/// report rather than letting the other's zero read as a miss.
-fn mergeBranch(a: i32, b: i32) i32 {
-    if (a == scan.unknown_branch or b == scan.unknown_branch) return scan.unknown_branch;
-    return a +| b;
 }
 
 // One range set per contributing process: sets from different processes do not
@@ -530,13 +522,13 @@ fn scanOne(job: *ScanJob, w: *Worker, url: []const u8) !void {
     if (!mapped and !entry.direct) return;
     // Parsed once, then scored against each process's ranges. The parse is a
     // function of the source alone, and a CI run repeats a script per worker.
-    var prep = scan.prepare(a, code, map_json, langOf(url)) catch {
+    const paths: Paths = .{ .a = a, .script = url, .root = job.root };
+    const prep = scan.prepare(a, code, map_json, langOf(url), paths) catch {
         w.unparsed += 1;
         return;
     };
     // Report the sources it maps to, not the generated file.
     if (mapped) w.remapped.put(url, {}) catch {};
-    const base = std.fs.path.dirname(url) orelse ".";
     if (!mapped and !w.src_spans.contains(url)) {
         const rows = try w.gpa.alloc(LineSpan, prep.spans.len);
         const end: u32 = @intCast(code.len);
@@ -550,72 +542,47 @@ fn scanOne(job: *ScanJob, w: *Worker, url: []const u8) !void {
         try w.src_spans.put(try w.gpa.dupe(u8, url), rows);
     }
 
-    // Within one process the highest count on a line wins; across processes the
-    // counts add, because each process really did execute the line that often.
     // One scratch arena reset between sets, rather than a fresh mapping each.
     var set_arena = std.heap.ArenaAllocator.init(w.gpa);
     defer set_arena.deinit();
+    const totals: scan.Totals = try .init(a, &prep);
     for (entry.sets.items) |set| {
         _ = set_arena.reset(.retain_capacity);
-        const sa = set_arena.allocator();
+        scan.scoreSet(set_arena.allocator(), &prep, set.items, totals) catch continue;
+    }
 
-        var hits: std.ArrayList(scan.Hit) = .empty;
-        var resolved: std.ArrayList(scan.Hit) = .empty;
-        var items: std.ArrayList(scan.ItemHit) = .empty;
-        scan.scoreSet(sa, sa, &prep, set.items, &hits, &resolved, &items) catch continue;
-
-        if (!mapped) {
-            var per_set = std.AutoHashMap(i32, i32).init(sa);
-            for (hits.items) |h| {
-                const g = try per_set.getOrPut(h.line);
-                if (!g.found_existing or g.value_ptr.* < h.count) g.value_ptr.* = h.count;
-            }
-            var it = per_set.iterator();
-            while (it.next()) |e| try record(w, url, e.key_ptr.*, e.value_ptr.*);
-            for (items.items) |item| try recordItem(w, url, item, code);
-            continue;
-        }
-
-        var per_set = std.StringHashMap(std.AutoHashMap(i32, i32)).init(sa);
-        for (hits.items) |h| {
-            const src = prep.sources[@intCast(h.source)];
-            const abs = mappedSource(sa, base, src, job.root) orelse continue;
-            const f = try per_set.getOrPut(abs);
-            if (!f.found_existing) f.value_ptr.* = .init(sa);
-            const g = try f.value_ptr.getOrPut(h.line);
-            if (!g.found_existing or g.value_ptr.* < h.count) g.value_ptr.* = h.count;
-        }
-        var fi = per_set.iterator();
-        while (fi.next()) |fe| {
-            var li = fe.value_ptr.iterator();
-            while (li.next()) |le| try record(w, fe.key_ptr.*, le.key_ptr.*, le.value_ptr.*);
-        }
-        for (resolved.items) |h| {
-            const src = prep.sources[@intCast(h.source)];
-            const abs = mappedSource(sa, base, src, job.root) orelse continue;
-            const gop = try w.resolved.getOrPut(.{ .file = abs, .line = h.line });
-            if (!gop.found_existing) {
-                gop.key_ptr.file = try w.gpa.dupe(u8, abs);
-                gop.value_ptr.* = h.count;
-            } else if (gop.value_ptr.* < h.count) gop.value_ptr.* = h.count;
-        }
-        for (items.items) |item| {
-            if (item.source < 0 or item.source >= prep.sources.len) continue;
-            const src = prep.sources[@intCast(item.source)];
-            const abs = mappedSource(sa, base, src, job.root) orelse continue;
-            try recordItem(w, abs, item, code);
-        }
+    for (prep.lines, totals.lines) |at, count| try record(w, prep.files[at.file], at.line, count);
+    for (prep.resolved, totals.resolved) |at, count| {
+        if (count == 0) continue;
+        const file = prep.files[at.file];
+        const gop = try w.resolved.getOrPut(.{ .file = file, .line = at.line });
+        if (!gop.found_existing) {
+            gop.key_ptr.file = try w.gpa.dupe(u8, file);
+            gop.value_ptr.* = count;
+        } else if (gop.value_ptr.* < count) gop.value_ptr.* = count;
+    }
+    for (prep.items, prep.places, totals.items) |item, place, count| {
+        const at = place orelse continue;
+        try recordItem(w, prep.files[at.file], at, item, count, !mapped, code);
     }
 }
 
-/// Where a source-map entry lands on disk, or null when that is outside the
-/// project. A map names its own sources, so without this a crafted or careless
-/// one reports files nobody asked about -- and the html reporter reads them.
-fn mappedSource(a: std.mem.Allocator, base: []const u8, src: []const u8, root: []const u8) ?[]const u8 {
-    const abs = normalizePath(a, std.fs.path.resolve(a, &.{ base, src }) catch return null);
-    if (!pathStartsWith(abs, root)) return null;
-    return abs;
-}
+/// The files one script's counts land in, for `scan.prepare`.
+const Paths = struct {
+    a: std.mem.Allocator,
+    script: []const u8,
+    root: []const u8,
+
+    /// Where a source-map entry lands on disk, or null when that is outside the
+    /// project. A map names its own sources, so without this a crafted or careless
+    /// one reports files nobody asked about -- and the html reporter reads them.
+    pub fn source(self: Paths, src: []const u8) ?[]const u8 {
+        const base = std.fs.path.dirname(self.script) orelse ".";
+        const abs = normalizePath(self.a, std.fs.path.resolve(self.a, &.{ base, src }) catch return null);
+        if (!pathStartsWith(abs, self.root)) return null;
+        return abs;
+    }
+};
 
 /// A sibling `.map`, or an inline base64 map, which is what tsc and esbuild
 /// emit by default.
@@ -656,23 +623,30 @@ fn record(w: *Worker, file: []const u8, line: i32, count: i32) !void {
     } else gop.value_ptr.* +|= count;
 }
 
-fn recordItem(w: *Worker, file: []const u8, item: scan.ItemHit, code: []const u8) !void {
+/// `direct` is a script read straight off disk rather than remapped through a
+/// bundle, so its column is the source's own.
+fn recordItem(
+    w: *Worker,
+    file: []const u8,
+    at: scan.Place,
+    item: scan.Item,
+    count: i32,
+    direct: bool,
+    code: []const u8,
+) !void {
     if (item.is_branch) {
         const gop = try w.brs.getOrPut(.{
             .file = file,
-            .line = item.line,
-            .col = item.col,
+            .line = at.line,
+            .col = at.col,
             .btype = @intFromEnum(item.btype),
             .slot = item.slot,
         });
-        // `source == -1` is a script read straight off disk rather than remapped
-        // through a bundle, so its column is the source's own.
-        const direct = item.source == -1;
         if (!gop.found_existing) {
             gop.key_ptr.file = try w.gpa.dupe(u8, file);
-            gop.value_ptr.* = .{ .count = item.count, .span_end = item.span_end, .direct = direct };
+            gop.value_ptr.* = .{ .count = count, .span_end = item.span_end, .direct = direct };
         } else {
-            gop.value_ptr.count = mergeBranch(gop.value_ptr.count, item.count);
+            gop.value_ptr.count = scan.mergeBranch(gop.value_ptr.count, count);
             if (item.span_end > gop.value_ptr.span_end) gop.value_ptr.span_end = item.span_end;
             gop.value_ptr.direct = gop.value_ptr.direct or direct;
         }
@@ -682,14 +656,14 @@ fn recordItem(w: *Worker, file: []const u8, item: scan.ItemHit, code: []const u8
     if (item.name_len > 0 and item.name_start + item.name_len <= code.len) {
         name = code[item.name_start..][0..item.name_len];
     }
-    const gop = try w.fns.getOrPut(.{ .file = file, .line = item.line, .col = item.col });
+    const gop = try w.fns.getOrPut(.{ .file = file, .line = at.line, .col = at.col });
     if (!gop.found_existing) {
         gop.key_ptr.file = try w.gpa.dupe(u8, file);
-        gop.value_ptr.* = .{ .count = item.count, .name = try w.gpa.dupe(u8, name), .direct = item.source == -1 };
+        gop.value_ptr.* = .{ .count = count, .name = try w.gpa.dupe(u8, name), .direct = direct };
         return;
     }
-    gop.value_ptr.count +|= item.count;
-    gop.value_ptr.direct = gop.value_ptr.direct or item.source == -1;
+    gop.value_ptr.count +|= count;
+    gop.value_ptr.direct = gop.value_ptr.direct or direct;
     if (betterName(name, gop.value_ptr.name)) gop.value_ptr.name = try w.gpa.dupe(u8, name);
 }
 
@@ -1797,7 +1771,7 @@ fn report(init: std.process.Init, gpa: std.mem.Allocator, a: std.mem.Allocator, 
             if (!gop.found_existing) {
                 gop.value_ptr.* = e.value_ptr.*;
             } else {
-                gop.value_ptr.count = mergeBranch(gop.value_ptr.count, e.value_ptr.count);
+                gop.value_ptr.count = scan.mergeBranch(gop.value_ptr.count, e.value_ptr.count);
                 if (e.value_ptr.span_end > gop.value_ptr.span_end) gop.value_ptr.span_end = e.value_ptr.span_end;
                 gop.value_ptr.direct = gop.value_ptr.direct or e.value_ptr.direct;
             }
