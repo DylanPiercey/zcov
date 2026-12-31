@@ -36,7 +36,7 @@ it appears nowhere in the table.
 `src/cli.zig` › `readSourceMap` | 2026-07-26 | impact:med | effort:med
 
 Source-map semantics put `sources` and `sourceRoot` relative to the map's own
-URL, but `scanOne` resolves them against the directory of the generated script.
+URL, but `Paths.source` resolves them against the directory of the generated script.
 Those agree for a sibling `.map`, which is why nothing has caught it, and differ
 whenever a build writes maps into a subdirectory (`//# sourceMappingURL=maps/app.js.map`
 with `sourceRoot: "../src"`). The resolved path then misses the real file and the
@@ -67,5 +67,42 @@ one process saw, while lines, functions and branches saturating-add across
 processes. Duplicating a dump therefore leaves such a line at `DA:1,1` where a
 directly-hit line would read 2. Only the magnitude is affected, never the
 covered/uncovered verdict, which is why no suite caught it. Suggested direction:
-keep the per-set maximum, then add across sets and workers the way `record` does.
+keep the per-set maximum, then add across sets (`src/scan.zig` › `scoreSet`) and
+workers the way `record` does.
 Re-check by reporting one dump, then the same dump twice.
+
+## Code after a call that throws is reported as covered, which `ACCURACY.md` rules out
+
+`ACCURACY.md` › `Known inaccuracies` | 2026-12-31 | impact:med | effort:low
+
+"zcov never reports a line, function or branch as covered that did not run" does
+not hold for a statement after a call that throws. V8 counts blocks and draws no
+boundary after a call, so the rest of the block keeps the block's count; c8
+reports the same. `test/fuzz.mjs` cannot catch it, as every `throw` it writes is
+in the block it leaves, where V8 does draw one. Suggested direction: list it
+beside "Runtime-only dead code" and narrow the promise. Re-check with a function
+whose body is `fails();` then `after();`, called inside a `try`, where `fails`
+throws: `after();` reports a hit.
+
+## A source map whose numbers pass 32 bits panics a debug or safe build
+
+`src/scan.zig` › `decodeMappings` | 2026-12-31 | impact:low | effort:low
+
+The running totals are `i32` and added with `+=`, so a corrupt map can overflow
+one. `zig build` and ReleaseSafe panic there and lose the whole run, where a bad
+map should cost one script. The published ReleaseFast binary wraps in practice,
+though the overflow is undefined. Suggested direction: add with `+%`, as
+`Mapping.place` does. Re-check with a map whose first segment is at source column
+2147483647 and whose next adds one.
+
+## A source that is not valid UTF-8 is read at the wrong offsets
+
+`src/scan.zig` › `Offsets.init` | 2026-12-31 | impact:low | effort:low
+
+A character's length comes from its first byte alone, so in a Latin-1 file an `é`
+takes the next two characters with it, where V8 decodes it as one U+FFFD. Every
+offset after it is wrong, and a function that never ran can read as called. c8
+gets it right. Suggested direction: check the bytes that follow, and count an
+invalid sequence as the one unit a decoder puts in its place. Re-check by saving
+`// café au lait` in Latin-1 above one function that is called and one that is
+not: both report a call.
