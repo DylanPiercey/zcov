@@ -345,6 +345,57 @@ for (const c of CASES) {
   }
 }
 
+// A file that is not UTF-8 is read as Node decodes it, where a bad byte is one
+// character and takes none of the ones after it along.
+{
+  const proj = path.join(dir, "not-utf8");
+  fs.mkdirSync(proj, { recursive: true });
+  // Latin-1 é, an overlong slash, half a surrogate pair, a character past
+  // U+10FFFF, and 漢 and 𝒳 cut short.
+  const code = Buffer.concat(
+    ["e9", "c0af", "eda080", "f4908080", "e6bc", "f09d92"].flatMap((bad, i) => [
+      Buffer.from("/*"),
+      Buffer.from(bad, "hex"),
+      Buffer.from(`*/function f${i}(){}`),
+    ]),
+  );
+  fs.writeFileSync(path.join(proj, "main.js"), Buffer.concat([code, Buffer.from("f5();\n")]));
+  spawnSync(ZCOV, ["--cwd", ".", "-r", "json", "--", process.execPath, "main.js"], { cwd: proj, encoding: "utf8" });
+  const [file] = Object.values(JSON.parse(fs.readFileSync(path.join(proj, "coverage", "coverage-final.json"), "utf8")));
+  const got = Object.entries(file.fnMap).map(([id, fn]) => `${fn.name}@${fn.decl.start.column}:${file.f[id]}`).join(" ");
+  const want = Array.from({ length: 6 }, (_, i) => `f${i}@${code.toString().indexOf(`f${i}(`)}:${i === 5 ? 1 : 0}`).join(" ");
+  extra++;
+  if (got === want) console.log("  ok    a file that is not UTF-8 is read as Node decodes it");
+  else {
+    failed++;
+    console.log(`  FAIL  a file that is not UTF-8 is read as Node decodes it\n          want ${want}\n          got  ${got}`);
+  }
+}
+
+// A build can keep its maps in a folder of their own, named by any URL, and a
+// map's sources are relative to the map rather than to the script.
+for (const [i, [label, url]] of [
+  ["a relative URL", "my-maps/main.js.map"],
+  ["an encoded URL", "my%2Dmaps/main.js.map"],
+  ["an absolute path", path.join(dir, "map-folder2", "dist", "my-maps", "main.js.map")],
+  ["a path from the site's root", "/my-maps/main.js.map"],
+].entries()) {
+  const proj = path.join(dir, `map-folder${i}`);
+  fs.mkdirSync(path.join(proj, "dist", "my-maps"), { recursive: true });
+  fs.mkdirSync(path.join(proj, "src"));
+  fs.writeFileSync(path.join(proj, "src", "main.js"), 'console.log("ran");\n');
+  fs.writeFileSync(path.join(proj, "dist", "main.js"), `console.log("ran");\n//# sourceMappingURL=${url}\n`);
+  fs.writeFileSync(path.join(proj, "dist", "my-maps", "main.js.map"), JSON.stringify({ version: 3, sources: ["../../src/main.js"], names: [], mappings: "AAAA" }));
+  spawnSync(ZCOV, ["--cwd", ".", "-r", "lcov", "--", process.execPath, "dist/main.js"], { cwd: proj, encoding: "utf8" });
+  const lcov = fs.readFileSync(path.join(proj, "coverage", "lcov.info"), "utf8");
+  extra++;
+  if (/^SF:src\/main\.js[^]*^DA:1,1$/m.test(lcov)) console.log(`  ok    a map in another folder is found by ${label}, and its sources from there`);
+  else {
+    failed++;
+    console.log(`  FAIL  a map in another folder is found by ${label}, and its sources from there\n          ${lcov.slice(0, 200)}`);
+  }
+}
+
 // `**/test/**` must not match `contest/`: a `**` may only resume where a path
 // component starts, or default excludes silently drop production code.
 {

@@ -16,6 +16,9 @@ if (!fs.existsSync(ZCOV)) {
   process.exit(1);
 }
 
+// Two dumps of one process in the same millisecond share a file name.
+const LATER = "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 9);\n";
+
 // Each case writes `files`, runs `entry` once per `env`, and checks `expect`
 // against the lcov record for `assert`. See any case below for the shape.
 const CASES = [
@@ -290,6 +293,177 @@ const CASES = [
   },
 
   {
+    name: "a function right after a statement keeps its own range",
+    why: "minified code puts them side by side, and an uncalled one zeroed the rest of the file",
+    files: {
+      "main.js": `function used() { return 1 }function idle() { return 2 }\nused();\n`,
+    },
+    expect: { lines: { 1: 1, 2: 1 } },
+  },
+
+  {
+    name: "a hoisted function right after a return does not revive what follows",
+    why: "its count spread over the dead statements after it",
+    files: {
+      "main.js": `function f() {\n  return g();function g() { return 1 }\n  dead();\n}\nf();\n`,
+    },
+    expect: { lines: { 2: 1, 3: 0, 5: 1 } },
+  },
+
+  {
+    name: "a byte order mark an import drops shifts no count",
+    why: "V8's offsets were one short, and the arm nobody took read as taken",
+    files: { "main.mjs": `\ufeffconst pick = (x) => x?1:2;\npick(0);\n` },
+    entry: "main.mjs",
+    expect: { brs: { 1: [0, 1] } },
+  },
+  {
+    name: "a byte order mark a require keeps shifts no count",
+    why: "the same file is counted from the mark when it is not a module",
+    files: { "main.js": `\ufefffunction idle() {}\nfunction used() {}\nused();\n` },
+    expect: { fns: { 1: 0, 2: 1 } },
+  },
+  {
+    name: "a kept byte order mark shifts no count of a later dump",
+    why: "that one leaves out the script's own range, so its first is a function's",
+    files: {
+      "lib.js": `\ufeffmodule.exports = pick;\nfunction pick(x) { return x?1:2 }\n`,
+      "main.js": `const pick = require("./lib.js");\nrequire("node:v8").takeCoverage();\npick(0);\npick(0);\n`,
+    },
+    expect: { fns: { 2: 2 }, assert: "lib.js" },
+  },
+  {
+    name: "a dropped byte order mark shifts no count of a later dump",
+    why: "nothing in it starts at zero, so only the script's first dump says the mark is gone",
+    files: {
+      "lib.mjs": `\ufeffexport const pick = (x) => x?1:2;\n`,
+      "main.mjs": `import v8 from "node:v8";\nimport { pick } from "./lib.mjs";\nv8.takeCoverage();\n${LATER}pick(0);\n`,
+    },
+    entry: "main.mjs",
+    expect: { brs: { 1: [0, 1] }, assert: "lib.mjs" },
+  },
+  {
+    name: "a file one process imports and requires keeps a byte order mark for one of them",
+    why: "both are scripts of one process, and only the import dropped the mark",
+    files: {
+      "lib.js": `\ufefffunction ran() {\n}function idle() {\n}\nexports.ran = ran;\n`,
+      "main.js": `import("./lib.js").then(() => {\n  delete require.cache[require.resolve("./lib.js")];\n  require("./lib.js").ran();\n});\n`,
+    },
+    expect: { fns: { 1: 1, 2: 0 }, assert: "lib.js" },
+  },
+  {
+    name: "a dropped byte order mark does not wrap a range at the largest offset",
+    why: "the script's own range ended before it began, and nothing outside a function read as run",
+    files: { "main.mjs": `\ufefflet t = 1;\nt++;\n` },
+    entry: "main.mjs",
+    mutateDump: (d) => {
+      for (const s of d.result) if (s.url.endsWith("main.mjs")) s.functions[0].ranges[0].endOffset = 2 ** 32 - 1;
+      return d;
+    },
+    expect: { lines: { 1: 1, 2: 1 } },
+  },
+  ...(process.features.typescript
+    ? [
+        {
+          name: "a byte order mark dropped with a script's types shifts no count",
+          why: "Node adds a comment to such a script, so its length does not say the mark is gone",
+          files: { "main.mts": `\ufeffconst pick = (x: number) => x?1:2;\npick(0);\n` },
+          entry: "main.mts",
+          expect: { brs: { 1: [0, 1] } },
+        },
+      ]
+    : []),
+  {
+    name: "a map's columns do not count a byte order mark",
+    why: "the statement went to the line of the next token, and line 1 read as never run",
+    files: {
+      // The mark is on the first line, so the second one's columns stand as they are.
+      "bundle.mjs": `\ufeff[Date].map(String);\nlet t = Date?1:2;\n//# sourceMappingURL=bundle.mjs.map\n`,
+      "bundle.mjs.map": `{"version":3,"sources":["main.js"],"names":[],"mappings":"AAAA,CACE;AAEF,QACE"}`,
+      "main.js": `[\n  Date\n].map(String);\nlet t =\n  Date ? 1 : 2;\n`,
+    },
+    entry: "bundle.mjs",
+    expect: { lines: { 1: 1 }, brs: { 5: [1, 0] }, assert: "main.js" },
+  },
+
+  {
+    name: "a corrupt map does not count its way round to a real line",
+    why: "totals past 32 bits wrapped, and line 2 read as run",
+    files: {
+      "bundle.js": `one();\ntwo();\nthree();\nfunction one() {}\nfunction two() {}\nfunction three() {}\n//# sourceMappingURL=bundle.js.map\n`,
+      "bundle.js.map": `{"version":3,"sources":["main.js"],"names":[],"mappings":"AA+/////DA;AA+/////DA;AAGA"}`,
+      "main.js": `\nneverRan();\n`,
+    },
+    entry: "bundle.js",
+    expect: { lines: { 2: 0 }, assert: "main.js" },
+  },
+  {
+    name: "a corrupt map does not count its way round to a real source",
+    files: {
+      "bundle.js": `[1].map(String);\n[2].map(String);\n[3].map(String);\n[4].map(String);\n//# sourceMappingURL=bundle.js.map\n`,
+      "bundle.js.map": `{"version":3,"sources":["main.js"],"names":[],"mappings":"AAAA;A+/////DCA;A+/////DAA;AEAA"}`,
+      "main.js": `ran();\nneverRan();\n`,
+    },
+    entry: "bundle.js",
+    expect: { lines: { 1: 1, 2: 0 }, assert: "main.js" },
+  },
+  {
+    name: "a corrupt map does not count its way round to a real column",
+    files: {
+      "bundle.js": `[1].map(String);\n//# sourceMappingURL=bundle.js.map\n`,
+      "bundle.js.map": `{"version":3,"sources":["main.js"],"names":[],"mappings":"AAAA,+/////DAAA,+/////DAAA,EACA"}`,
+      "main.js": `ran();\nneverRan();\n`,
+    },
+    entry: "bundle.js",
+    expect: { lines: { 1: 1, 2: 0 }, assert: "main.js" },
+  },
+  {
+    name: "a corrupt map's number too long to hold does not read as a real line",
+    why: "its thirteenth digit lost its top bits, and line 2 read as run",
+    files: {
+      "bundle.js": `[1].map(String);\n//# sourceMappingURL=bundle.js.map\n`,
+      "bundle.js.map": `{"version":3,"sources":["main.js"],"names":[],"mappings":"AAigggggggggggQA"}`,
+      "main.js": `ran();\nneverRan();\n`,
+    },
+    entry: "bundle.js",
+    expect: { lines: { 2: 0 }, assert: "main.js" },
+  },
+  {
+    name: "code a map gives an impossible line is not given to the code before it",
+    why: "the entry was skipped, so the function never called read as run",
+    files: {
+      "bundle.js": `function dead(){x()}live();function live(){}function x(){}\n//# sourceMappingURL=bundle.js.map\n`,
+      "bundle.js.map": `{"version":3,"sources":["main.js"],"names":[],"mappings":"gBACA,IA+/////DA"}`,
+      "main.js": `function dead() {\n  neverRan();\n}\nran();\n`,
+    },
+    entry: "bundle.js",
+    expect: { lines: { 2: 0 }, assert: "main.js" },
+  },
+  {
+    name: "code past a number too long to hold is not given to the code before it",
+    why: "the map ended at the mapping before, so the function never called read as run",
+    files: {
+      "bundle.js": `function dead(){x()}live();function live(){}function x(){}\n//# sourceMappingURL=bundle.js.map\n`,
+      "bundle.js.map": `{"version":3,"sources":["main.js"],"names":[],"mappings":"gBACA,IAkgggggggggggQA"}`,
+      "main.js": `function dead() {\n  neverRan();\n}\nran();\n`,
+    },
+    entry: "bundle.js",
+    expect: { lines: { 2: 0 }, assert: "main.js" },
+  },
+
+  {
+    name: "code past a column too long to hold is not placed at the start of its line",
+    why: "the whole line went to that mapping, so the function never called read as run",
+    files: {
+      "bundle.js": `ran()?1:2;function dead(){never()}function ran(){}\n//# sourceMappingURL=bundle.js.map\n`,
+      "bundle.js.map": `{"version":3,"sources":["main.js"],"names":[],"mappings":"AAAA,hgggggggggggQAEA"}`,
+      "main.js": `ran() ? 1 : 2;\nfunction dead() {\n  never();\n}\n`,
+    },
+    entry: "bundle.js",
+    expect: { lines: { 1: 1, 3: 0 }, brs: { 1: [0, 1] }, assert: "main.js" },
+  },
+
+  {
     name: "a finally runs even though the try returned",
     why: "the dead-after-return rule must stop at the statement list boundary",
     files: {
@@ -490,6 +664,69 @@ const CASES = [
     expect: { brs: { 1: [0] } },
   },
   {
+    name: "a branch that is a function counts the times it was taken",
+    why: "it read the function's calls, so an arm whose function nobody called looked never taken",
+    files: {
+      "main.js": `const yes = process.argv.length < 99;\nconst called = yes ? () => 1 : () => 2;\nconst idle = yes ? () => 3 : () => 4;\ncalled();\ncalled();\n`,
+    },
+    expect: { brs: { 2: [1, 0], 3: [1, 0] } },
+  },
+  {
+    name: "a branch at a module's start reads the module's own count",
+    why: "no range encloses the module's, so the rule against reading a function's own left it at zero",
+    files: { "main.js": `if (process.argv.length > 99) never();\n` },
+    expect: { brs: { 1: [0, 1] } },
+  },
+  ...["", "\ufeff"].map((mark) => ({
+    name: `a function that opens a module${mark && " after a byte order mark"} does not hide that the module ran`,
+    why: "the function's own range was passed over, and the module's starts at the same place",
+    files: { "main.mjs": `${mark}()=>1;\n` },
+    entry: "main.mjs",
+    expect: { lines: { 1: 1 } },
+  })),
+  {
+    name: "a branch that is a function counts no call of a later dump",
+    why: "that one leaves out the range around it, and the function's calls were taken instead",
+    files: {
+      "main.js": `const cb = process.argv.length < 99 ? () => 1 : () => 2;\nrequire("node:v8").takeCoverage();\n${LATER}cb();\n`,
+    },
+    expect: { brs: { 1: [1, 0] } },
+  },
+  {
+    name: "an if whose block opens with a function counts the block",
+    why: "minified code leaves no space between them, and the side not taken read as taken",
+    files: {
+      "main.js": `function f(a) {\n  if (a) {function idle() {}\n    a = 2;\n  }\n  return a;\n}\nf(1);\nf(1);\n`,
+    },
+    expect: { brs: { 2: [2, 0] } },
+  },
+  {
+    name: "an empty arm of an if counts the times it was taken",
+    why: "its count was read past the semicolon, and V8 gives an empty else none of its own",
+    files: {
+      "main.js": `let t;\nfunction f(a) {\n  if (a) ; else t = 1;\n  if (a) t = 2; else ;\n  if (a);function idle() {}\n}\nf(0);\nf(1);\nf(1);\n`,
+    },
+    expect: { brs: { 3: [2, 1], 4: [2, 1], 5: [2, 1] } },
+  },
+  {
+    name: "an else that is an expression reads the count around it",
+    why: "its first operand starts where the side does, and only a later one has a count of its own",
+    files: {
+      "main.js": `let t, a = 0, b = 0;\n  if (a) t = 1; else b?t = 2:t = 3;\n`,
+    },
+    // The `if` first, then the conditional.
+    expect: { brs: { 2: [0, 1, 0, 1] } },
+  },
+  {
+    name: "a default that is a function nobody called is left out",
+    why: "the function's own zero looked like proof that the default was skipped",
+    // Enough of them to switch from scanning the ranges to looking them up.
+    files: {
+      "main.js": Array.from({ length: 60 }, (_, i) => `function on${i}(cb = () => {}) {}on${i}();\n`).join(""),
+    },
+    expect: { noBranchesOn: Array.from({ length: 60 }, (_, i) => i + 1) },
+  },
+  {
     name: "v8-to-istanbul: switch cases are branches",
     files: {
       "main.js": `function pick(n) {\n  switch (n) {\n    case 1:\n      return "one";\n    case 2:\n      return "two";\n    default:\n      return "other";\n  }\n}\npick(1);\n`,
@@ -655,7 +892,9 @@ for (const [i, c] of CASES.entries()) {
   if (c.mutateDump) {
     for (const f of fs.readdirSync(covDir)) {
       const p = path.join(covDir, f);
-      fs.writeFileSync(p, JSON.stringify(c.mutateDump(JSON.parse(fs.readFileSync(p, "utf8")))));
+      const dump = c.mutateDump(JSON.parse(fs.readFileSync(p, "utf8")));
+      fs.rmSync(p);
+      fs.writeFileSync(path.join(covDir, f), JSON.stringify(dump));
     }
   }
 
