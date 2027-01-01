@@ -439,9 +439,9 @@ The details that took measurement to get right:
 3. V8 offsets are UTF-16 code units while AST spans are bytes. Any source with
    non-ASCII drifts apart: one file with 139 box-drawing characters had 278 bytes
    of drift, and every line in it was mis-attributed.
-4. A statement that is a function expression sits exactly on that function's own
-   V8 range, and its count is the enclosing block's, so range 0 of a function is
-   skipped when it starts exactly at the statement, unless nothing encloses it. A
+4. A statement or branch that is a function expression sits exactly on that
+   function's own V8 range, and its count is the enclosing block's, so range 0 of a
+   function is skipped when it starts exactly there, unless nothing encloses it. A
    function entry is the opposite: its count is its own range. Applying the
    statement rule to functions reports every uncalled function as called.
 5. V8 percent-encodes script URLs, so a path containing `[` arrives as `%5B` and
@@ -473,12 +473,13 @@ The details that took measurement to get right:
     the end of the enclosing statement list, which the parse already knows.
     Widening the range there rather than overriding counts directly leaves
     anything nested inside it, such as a hoisted function callable from before
-    the jump, winning on its own count; and a continuation can never exceed the
-    block it sits in, so it only lowers. This was the last source of false
-    positives in all three of lines, functions and branches.
+    the jump, winning on its own count; and a continuation cannot exceed the block
+    it sits in, so it only lowers, except where V8 itself
+    [counts too high](ACCURACY.md#code-after-a-loop-that-makes-functions). This was
+    the largest source of false positives, in both lines and branches.
 
-Known inaccuracies are enumerated in [ACCURACY.md](ACCURACY.md), all 13 of them,
-with the mechanism for each.
+Known inaccuracies are listed in [ACCURACY.md](ACCURACY.md), with the mechanism
+for each.
 
 ## Licence
 

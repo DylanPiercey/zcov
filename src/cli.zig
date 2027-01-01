@@ -516,14 +516,14 @@ fn scanOne(job: *ScanJob, w: *Worker, url: []const u8) !void {
 
     // Anything carrying a source map is remapped even when it also looks
     // reportable: `tsc` output sits beside its sources and would score itself.
-    const map_json = readSourceMap(job.io, a, url, code);
+    const map = readSourceMap(job.io, a, url, code);
 
-    const mapped = map_json != null;
+    const mapped = map != null;
     if (!mapped and !entry.direct) return;
     // Parsed once, then scored against each process's ranges. The parse is a
     // function of the source alone, and a CI run repeats a script per worker.
-    const paths: Paths = .{ .a = a, .script = url, .root = job.root };
-    const prep = scan.prepare(a, code, map_json, langOf(url), paths) catch {
+    const paths: Paths = .{ .a = a, .script = url, .base = if (map) |m| m.file else url, .root = job.root };
+    const prep = scan.prepare(a, code, if (map) |m| m.json else null, langOf(url), paths) catch {
         w.unparsed += 1;
         return;
     };
@@ -546,6 +546,7 @@ fn scanOne(job: *ScanJob, w: *Worker, url: []const u8) !void {
     var set_arena = std.heap.ArenaAllocator.init(w.gpa);
     defer set_arena.deinit();
     const totals: scan.Totals = try .init(a, &prep);
+    if (prep.marked_len) |len| restoreMark(len, entry.sets.items);
     for (entry.sets.items) |set| {
         _ = set_arena.reset(.retain_capacity);
         scan.scoreSet(set_arena.allocator(), &prep, set.items, totals) catch continue;
@@ -567,42 +568,69 @@ fn scanOne(job: *ScanJob, w: *Worker, url: []const u8) !void {
     }
 }
 
+/// Node can drop a script's byte order mark before V8 sees it, which leaves every offset
+/// one short. With the mark kept, only the script's own range starts at zero, and it is as
+/// long as the file. A process's later dump can leave that range out, and then goes by the
+/// script's other dumps.
+fn restoreMark(len: u32, sets: []const std.ArrayList(scan.Range)) void {
+    for (sets) |set| {
+        if (set.items[0].start == 0 and set.items[0].end != len) break;
+    } else return;
+    for (sets) |set| if (set.items[0].start != 0 or set.items[0].end != len) for (set.items) |*r| {
+        r.start +|= 1;
+        r.end +|= 1;
+    };
+}
+
 /// The files one script's counts land in, for `scan.prepare`.
 const Paths = struct {
     a: std.mem.Allocator,
     script: []const u8,
+    /// The file a map's sources are relative to, which is `SourceMap.file`.
+    base: []const u8,
     root: []const u8,
 
     /// Where a source-map entry lands on disk, or null when that is outside the
     /// project. A map names its own sources, so without this a crafted or careless
     /// one reports files nobody asked about -- and the html reporter reads them.
     pub fn source(self: Paths, src: []const u8) ?[]const u8 {
-        const base = std.fs.path.dirname(self.script) orelse ".";
-        const abs = normalizePath(self.a, std.fs.path.resolve(self.a, &.{ base, src }) catch return null);
+        const dir = std.fs.path.dirname(self.base) orelse ".";
+        const abs = normalizePath(self.a, std.fs.path.resolve(self.a, &.{ dir, src }) catch return null);
         if (!pathStartsWith(abs, self.root)) return null;
         return abs;
     }
 };
 
+/// `file` is where the map was read from: its own file, or the script when it is
+/// inline. A build can keep its maps in a folder of their own, and the sources
+/// are relative to that folder rather than to the script's.
+const SourceMap = struct { json: []const u8, file: []const u8 };
+
 /// A sibling `.map`, or an inline base64 map, which is what tsc and esbuild
 /// emit by default.
-fn readSourceMap(io: std.Io, a: std.mem.Allocator, url: []const u8, code: []const u8) ?[]const u8 {
+fn readSourceMap(io: std.Io, a: std.mem.Allocator, url: []const u8, code: []const u8) ?SourceMap {
     const map_path = std.mem.concat(a, u8, &.{ url, ".map" }) catch return null;
     if (std.Io.Dir.cwd().readFileAlloc(io, map_path, a, .limited(1 << 28))) |json| {
-        return json;
+        return .{ .json = json, .file = map_path };
     } else |_| {}
 
     const at = std.mem.lastIndexOf(u8, code, "sourceMappingURL=") orelse return null;
     var target = code[at + "sourceMappingURL=".len ..];
     if (std.mem.indexOfAny(u8, target, "\r\n")) |end| target = target[0..end];
-    target = std.mem.trim(u8, target, " \t*/");
+    target = std.mem.trimEnd(u8, std.mem.trimStart(u8, target, " \t"), " \t*/");
 
-    // A plain path is resolved against the script's own directory, which is
-    // what a build that writes its maps into a subdirectory produces.
+    // A URL is resolved against the script's own directory, which is what a build
+    // that writes its maps into a subdirectory produces. One from the root of a
+    // site looks like an absolute path, and is tried from that directory too.
     if (!std.mem.startsWith(u8, target, "data:")) {
         const dir = std.fs.path.dirname(url) orelse ".";
-        const joined = std.fs.path.resolve(a, &.{ dir, target }) catch return null;
-        return std.Io.Dir.cwd().readFileAlloc(io, joined, a, .limited(1 << 28)) catch null;
+        const path = percentDecode(a, target) catch target;
+        for ([_][]const u8{ path, std.mem.trimStart(u8, path, "/") }) |p| {
+            const file = std.fs.path.resolve(a, &.{ dir, p }) catch return null;
+            const json = std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(1 << 28)) catch continue;
+            return .{ .json = json, .file = file };
+        }
+        return null;
     }
 
     const b64_tag = "base64,";
@@ -612,7 +640,7 @@ fn readSourceMap(io: std.Io, a: std.mem.Allocator, url: []const u8, code: []cons
     const len = dec.calcSizeForSlice(payload) catch return null;
     const out = a.alloc(u8, len) catch return null;
     dec.decode(out, payload) catch return null;
-    return out;
+    return .{ .json = out, .file = url };
 }
 
 fn record(w: *Worker, file: []const u8, line: i32, count: i32) !void {

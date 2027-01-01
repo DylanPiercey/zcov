@@ -31,9 +31,6 @@ pub const Item = struct {
     probe: u32,
     loc: u32,
     is_branch: bool,
-    /// Reads a block branch one character in, so the count comes from the body
-    /// rather than the block. Applied in UTF-16 space, where V8 offsets live.
-    bias: u8 = 0,
     btype: BranchType = .@"if",
     slot: u16 = 0,
     /// An `if` with no `else` still has two branches; the implicit one ran
@@ -79,7 +76,7 @@ pub const Offsets = struct {
         var b: u32 = 0;
         var u: u32 = 0;
         while (b < code.len) {
-            const len = std.unicode.utf8ByteSequenceLength(code[b]) catch 1;
+            const len = charLen(code[b..]);
             if (code[b] == '\n') {
                 try line_b.append(gpa, b + 1);
                 try line_u16.append(gpa, u + 1);
@@ -115,9 +112,29 @@ pub const Offsets = struct {
     }
 };
 
+/// How many bytes the next character takes. Bytes that are not UTF-8 take what a
+/// decoder replaces with one U+FFFD: as much of a character as they begin.
+fn charLen(bytes: []const u8) u3 {
+    const len: u3, const min: u8, const max: u8 = switch (bytes[0]) {
+        0xC2...0xDF => .{ 2, 0x80, 0xBF },
+        0xE0 => .{ 3, 0xA0, 0xBF },
+        0xE1...0xEC, 0xEE, 0xEF => .{ 3, 0x80, 0xBF },
+        0xED => .{ 3, 0x80, 0x9F },
+        0xF0 => .{ 4, 0x90, 0xBF },
+        0xF1...0xF3 => .{ 4, 0x80, 0xBF },
+        0xF4 => .{ 4, 0x80, 0x8F },
+        else => return 1,
+    };
+    if (bytes.len < 2 or bytes[1] < min or bytes[1] > max) return 1;
+    var n: u3 = 2;
+    while (n < len and n < bytes.len and bytes[n] & 0xC0 == 0x80) n += 1;
+    return n;
+}
+
 const Segment = struct { gen_line: u32, gen_col: u32, source: i32, src_line: i32, src_col: i32 };
 pub const Range = struct { start: u32, end: u32, count: i32, fn_root: bool };
 
+/// The next number, or null where the string ends or holds none that fits.
 fn decodeVlq(s: []const u8, i: *usize) ?i32 {
     var result: i64 = 0;
     // Wider than the shift it feeds, so an over-long VLQ is rejected by the
@@ -135,8 +152,9 @@ fn decodeVlq(s: []const u8, i: *usize) ?i32 {
         };
         i.* += 1;
         // Checked before the shift, so an over-long VLQ is rejected rather than
-        // wrapping. Column deltas in a big bundle legitimately reach 7 digits.
-        if (shift > 60) return null;
+        // wrapping. Six digits span the longest script V8 takes, and a thirteenth
+        // would lose its top bits.
+        if (shift > 55) return null;
         result += (digit & 31) << @as(u6, @intCast(shift));
         if (digit & 32 == 0) {
             const negative = result & 1 == 1;
@@ -148,6 +166,11 @@ fn decodeVlq(s: []const u8, i: *usize) ?i32 {
         shift += 5;
     }
     return null;
+}
+
+/// `total` and the next number, or null where there is none or the sum does not fit.
+fn advance(total: i32, s: []const u8, i: *usize) ?i32 {
+    return std.math.add(i32, total, decodeVlq(s, i) orelse return null) catch null;
 }
 
 fn decodeMappings(gpa: std.mem.Allocator, mappings: []const u8) ![]Segment {
@@ -170,25 +193,36 @@ fn decodeMappings(gpa: std.mem.Allocator, mappings: []const u8) ![]Segment {
             i += 1;
             continue;
         }
-        const d0 = decodeVlq(mappings, &i) orelse break;
-        gen_col += d0;
+        gen_col = advance(gen_col, mappings, &i) orelse {
+            gen_col +|= 1;
+            break;
+        };
         // A one-field segment carries no source; skip it.
         if (i >= mappings.len or mappings[i] == ',' or mappings[i] == ';') continue;
-        source += decodeVlq(mappings, &i) orelse break;
-        src_line += decodeVlq(mappings, &i) orelse break;
-        src_col += decodeVlq(mappings, &i) orelse break;
+        source = advance(source, mappings, &i) orelse break;
+        src_line = advance(src_line, mappings, &i) orelse break;
+        src_col = advance(src_col, mappings, &i) orelse break;
         // An optional name index may follow.
         if (i < mappings.len and mappings[i] != ',' and mappings[i] != ';') {
             _ = decodeVlq(mappings, &i) orelse break;
         }
         try out.append(gpa, .{
             .gen_line = gen_line,
-            .gen_col = @intCast(@max(0, gen_col)),
+            .gen_col = @max(0, gen_col),
             .source = source,
             .src_line = src_line,
             .src_col = src_col,
         });
-    }
+    } else return out.toOwnedSlice(gpa);
+    // Everything counts from the number before it, so past one that can't be read the
+    // map says nothing. What follows goes nowhere, and not to the mapping before it.
+    try out.append(gpa, .{
+        .gen_line = gen_line,
+        .gen_col = @max(0, gen_col),
+        .source = -1,
+        .src_line = -1,
+        .src_col = 0,
+    });
     return out.toOwnedSlice(gpa);
 }
 
@@ -212,13 +246,13 @@ pub fn lessRange(_: void, a: Range, b: Range) bool {
 
 /// Raises each slot of `counts` to the highest count read for it: that of the
 /// innermost range containing the offset, by a stack sweep over sorted ranges.
-/// `skip_fn_roots` is the statement rule below. Functions and branches want the
-/// plain innermost range: a function's count *is* the count of its own range.
+/// `items` is what the slots are, when that is functions and branches. A function
+/// wants the plain innermost range: its count *is* the count of its own range.
 fn scoreOffsets(
     gpa: std.mem.Allocator,
     reads: Reads,
     ranges: []const Range,
-    skip_fn_roots: bool,
+    items: ?[]const Item,
     counts: []i32,
 ) !void {
     var open: std.ArrayList(Range) = .empty;
@@ -232,8 +266,11 @@ fn scoreOffsets(
         while (open.items.len > 0 and open.items[open.items.len - 1].end <= offset) {
             _ = open.pop();
         }
-        // A statement that *is* a function sits on that function's own range, so
-        // prefer the enclosing count -- but fall back to it at a module's start.
+        // A statement or branch that *is* a function sits on that function's own
+        // range, which counts calls, so take the enclosing count. Only at a module's
+        // start, after any byte order mark, is that range the module's own, which
+        // nothing encloses.
+        const skip_fn_roots = if (items) |list| list[slot].is_branch else true;
         var fallback: ?i32 = null;
         var i = open.items.len;
         while (i > 0) {
@@ -243,7 +280,7 @@ fn scoreOffsets(
             // already ended; a finished sibling must not lend out its count.
             if (r.end <= offset) continue;
             if (skip_fn_roots and r.fn_root and r.start == offset) {
-                if (fallback == null) fallback = r.count;
+                if (offset <= 1) fallback = r.count;
                 continue;
             }
             counts[slot] = @max(counts[slot], r.count);
@@ -508,6 +545,9 @@ pub fn applyContinuations(reach_from: ReachMap, ranges: []Range) void {
     if (reach_from.size == 0) return;
     var grew = false;
     for (ranges) |*r| {
+        // In minified code a function can start right where a statement ends, but
+        // V8 always knows where a function ends.
+        if (r.fn_root) continue;
         const reach = reach_from.get(r.start) orelse continue;
         if (r.end < reach.min_end or reach.list_end <= r.end) continue;
         r.end = reach.list_end;
@@ -783,12 +823,12 @@ pub fn collectItems(
             // `ignore if` drops the whole group: with its only remaining arm
             // gone there is no branch left to record.
             if (Ignore.has(ignore.no_consequent, s.start)) continue;
-            // A bodyless consequent behaves as a block, so both arms
-            // read one character in regardless of how they were written.
-            try out.append(gpa, branchItem(spans, s, n.consequent, .@"if", 0, 1));
+            try out.append(gpa, branchItem(spans, s, n.consequent, .@"if", 0));
             if (Ignore.has(ignore.no_alternate, s.start)) continue;
-            if (n.alternate != .null) {
-                try out.append(gpa, branchItem(spans, s, n.alternate, .@"if", 1, 1));
+            // V8 gives an `else ;` a range and never counts it, so it is worked out
+            // the way a missing `else` is.
+            if (n.alternate != .null and data[@intFromEnum(n.alternate)] != .empty_statement) {
+                try out.append(gpa, branchItem(spans, s, n.alternate, .@"if", 1));
             } else {
                 try out.append(gpa, .{
                     .probe = s.start,
@@ -803,8 +843,8 @@ pub fn collectItems(
         },
         .conditional_expression => |n| {
             if (ignore.covers(s.start)) continue;
-            try out.append(gpa, branchItem(spans, s, unwrapParens(data, n.consequent), .cond_expr, 0, 0));
-            try out.append(gpa, branchItem(spans, s, unwrapParens(data, n.alternate), .cond_expr, 1, 0));
+            try out.append(gpa, branchItem(spans, s, unwrapParens(data, n.consequent), .cond_expr, 0));
+            try out.append(gpa, branchItem(spans, s, unwrapParens(data, n.alternate), .cond_expr, 1));
         },
         .logical_expression => {
             if (nested_logical[i] or ignore.covers(s.start)) continue;
@@ -815,14 +855,14 @@ pub fn collectItems(
         .switch_statement => |n| {
             if (ignore.covers(s.start)) continue;
             for (tree.extra(n.cases), 0..) |c, k| {
-                try out.append(gpa, branchItem(spans, s, c, .@"switch", @intCast(k), 0));
+                try out.append(gpa, branchItem(spans, s, c, .@"switch", @intCast(k)));
             }
         },
         .assignment_pattern => |n| {
             if (n.right == .null or ignore.covers(s.start)) continue;
             // V8 emits no range for a default parameter, so the probe would read
             // whatever encloses it; `unevidenced` looks inside instead.
-            var it = branchItem(spans, s, n.right, .default_arg, 0, 0);
+            var it = branchItem(spans, s, n.right, .default_arg, 0);
             it.unevidenced = true;
             it.end = spans[@intFromEnum(n.right)].end;
             try out.append(gpa, it);
@@ -860,7 +900,7 @@ fn methodItem(data: anytype, spans: anytype, s: anytype, key: anytype, value: an
     return it;
 }
 
-fn branchItem(spans: anytype, at: anytype, node: anytype, btype: BranchType, slot: u16, bias: u8) Item {
+fn branchItem(spans: anytype, at: anytype, node: anytype, btype: BranchType, slot: u16) Item {
     return .{
         .probe = spans[@intFromEnum(node)].start,
         .loc = at.start,
@@ -868,7 +908,6 @@ fn branchItem(spans: anytype, at: anytype, node: anytype, btype: BranchType, slo
         .is_branch = true,
         .btype = btype,
         .slot = slot,
-        .bias = bias,
     };
 }
 
@@ -910,7 +949,7 @@ fn flattenLogical(
         try flattenLogical(gpa, data, spans, l.right, at, slot, out);
         return;
     }
-    try out.append(gpa, branchItem(spans, at, node, .binary_expr, slot.*, 0));
+    try out.append(gpa, branchItem(spans, at, node, .binary_expr, slot.*));
     slot.* += 1;
 }
 
@@ -918,7 +957,7 @@ fn flattenLogical(
 /// items were collected so the implicit-else subtraction still lines up.
 fn scoreItems(gpa: std.mem.Allocator, prep: *const Prepared, ranges: []const Range) ![]i32 {
     const counts = try zeros(gpa, prep.items.len);
-    try scoreOffsets(gpa, prep.item_reads, ranges, false, counts);
+    try scoreOffsets(gpa, prep.item_reads, ranges, prep.items, counts);
 
     // An implicit else ran however many times its `if` did that its body did not.
     for (prep.items, 0..) |it, i| {
@@ -935,17 +974,18 @@ fn scoreItems(gpa: std.mem.Allocator, prep: *const Prepared, ranges: []const Ran
     for (prep.defaults) |default| {
         // V8 emits ranges only for code that did *not* run, so a zero range over
         // the expression proves the default was skipped. Otherwise it is unknown.
+        // One that starts with it is a function's own, and says nobody called it.
         counts[default.item] = unknown_branch;
         if (zero_reach.len == 0) {
             for (ranges) |r| {
-                if (r.start > default.start) break;
+                if (r.start >= default.start) break;
                 scanned += 1;
                 if (r.count == 0 and r.end >= default.end) counts[default.item] = 0;
             }
             if (scanned > 2 * ranges.len) zero_reach = try zeroReach(gpa, ranges);
             continue;
         }
-        const upto = rangesStartingAtOrBefore(ranges, default.start);
+        const upto = rangesStartingAtOrBefore(ranges, default.start - 1);
         if (upto > 0 and zero_reach[upto - 1] >= default.end) counts[default.item] = 0;
     }
     return counts;
@@ -1049,6 +1089,8 @@ pub const Prepared = struct {
     /// Every line a statement lands on.
     lines: []const Line,
     statements: Reads,
+    /// How many units a script that opens with a byte order mark takes.
+    marked_len: ?u32,
     /// Every line a mapping segment lands on, statement or not.
     resolved: []const Line,
     segments: Reads,
@@ -1074,6 +1116,7 @@ pub fn prepare(
     lang: yuku.ast.Lang,
     paths: anytype,
 ) !Prepared {
+    const marked = std.mem.startsWith(u8, code, "\u{FEFF}");
     var files: std.StringArrayHashMapUnmanaged(void) = .empty;
     var file_of: std.ArrayList(?u32) = .empty;
     var segments: []Segment = &.{};
@@ -1104,6 +1147,10 @@ pub fn prepare(
         const mappings_val = map.value.object.get("mappings") orelse return error.NoMappings;
         if (mappings_val != .string) return error.BadSourceMap;
         segments = try decodeMappings(a, mappings_val.string);
+        // A map's columns do not count a byte order mark, and every offset does.
+        if (marked) for (segments) |*seg| {
+            if (seg.gen_line == 0) seg.gen_col +|= 1;
+        };
         std.sort.pdq(Segment, segments, {}, lessSegment);
     } else try files.put(a, paths.script, {});
 
@@ -1161,7 +1208,7 @@ pub fn prepare(
     var defaults: std.ArrayList(Default) = .empty;
     for (items.items, places, item_offsets, item_slots, 0..) |it, *place, *offset, *slot, i| {
         place.* = mapping.place(it.loc);
-        offset.* = off.toU16(it.probe) + it.bias;
+        offset.* = off.toU16(it.probe);
         slot.* = @intCast(i);
         if (!it.unevidenced) continue;
         try defaults.append(a, .{ .item = slot.*, .start = off.toU16(it.probe), .end = off.toU16(it.end) });
@@ -1177,6 +1224,7 @@ pub fn prepare(
         .files = files.keys(),
         .lines = lines.keys(),
         .statements = .{ .offsets = statement_offsets.items, .slots = statement_slots.items },
+        .marked_len = if (marked) end_u else null,
         .resolved = resolved.keys(),
         .segments = .{ .offsets = segment_offsets.items, .slots = segment_slots.items },
         .items = items.items,
@@ -1211,12 +1259,12 @@ pub const Totals = struct {
 pub fn scoreSet(scratch: std.mem.Allocator, prep: *const Prepared, ranges: []Range, totals: Totals) !void {
     applyContinuations(prep.reach, ranges);
     const lines = try zeros(scratch, prep.lines.len);
-    try scoreOffsets(scratch, prep.statements, ranges, true, lines);
+    try scoreOffsets(scratch, prep.statements, ranges, null, lines);
     for (totals.lines, lines) |*total, count| total.* +|= count;
 
     // Every segment, not just the ones a statement sits on: a bundler inlines
     // code whose statements never anchor anywhere.
-    try scoreOffsets(scratch, prep.segments, ranges, true, totals.resolved);
+    try scoreOffsets(scratch, prep.segments, ranges, null, totals.resolved);
 
     // `unknown_branch` travels to the merge rather than being dropped here: one
     // appearance proving a default skipped must not outvote one that could not tell.
